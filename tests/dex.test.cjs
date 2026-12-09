@@ -327,7 +327,8 @@ function createDalvikRuntime(dex, framework) {
   function encodeVal(typeDesc, val) {
     if (typeDesc === 'F') return f32ToI32(val);
     if (typeDesc === 'Z') return val ? 1 : 0;
-    if (typeDesc === 'I' || typeDesc === 'C') return val | 0;
+    if (typeDesc === 'C') return (typeof val === 'string' ? val.charCodeAt(0) : val) | 0;
+    if (typeDesc === 'I' || typeDesc === 'S' || typeDesc === 'B') return val | 0;
     if (typeDesc === 'D') return f64ToWords(val);
     if (typeDesc === 'J') {
       const b = BigInt(Math.trunc(val));
@@ -362,6 +363,111 @@ function createDalvikRuntime(dex, framework) {
   function execCode(methodEntry, argVals) {
     const { regs: nRegs, ins, insns, tries } = methodEntry.code;
     const regs = new Array(nRegs).fill(0);
+    const readLong = idx => (BigInt.asIntN(32, BigInt(regs[idx + 1] | 0)) << 32n) | BigInt(regs[idx] >>> 0);
+    const writeLong = (idx, b) => {
+      regs[idx] = Number(b & 0xffffffffn) | 0;
+      regs[idx + 1] = Number((b >> 32n) & 0xffffffffn) | 0;
+    };
+    const readDouble = idx => wordsToF64(regs[idx], regs[idx + 1]);
+    const writeDouble = (idx, val) => {
+      const [lo, hi] = f64ToWords(val);
+      regs[idx] = lo;
+      regs[idx + 1] = hi;
+    };
+    const toInt32Sat = x => {
+      if (Number.isNaN(x)) return 0;
+      if (x >= 2147483647) return 2147483647;
+      if (x <= -2147483648) return -2147483648;
+      return Math.trunc(x) | 0;
+    };
+    const toInt64Sat = x => {
+      if (Number.isNaN(x)) return 0n;
+      if (x >= 9223372036854775808) return 9223372036854775807n;
+      if (x <= -9223372036854775808) return -9223372036854775808n;
+      return BigInt(Math.trunc(x));
+    };
+    const decodeFieldRead = (op, fld, v) => {
+      if (fld.ty === 'F') return f32ToI32(v);
+      if (fld.ty === 'Z' || op === 0x55 || op === 0x63) return v ? 1 : 0;
+      if (fld.ty === 'B' || op === 0x56 || op === 0x64) return s8(v);
+      if (fld.ty === 'C' || op === 0x57 || op === 0x65) return (typeof v === 'string' ? v.charCodeAt(0) : v) & 0xffff;
+      if (fld.ty === 'S' || op === 0x58 || op === 0x66) return s16(v);
+      return v;
+    };
+    const encodeFieldWrite = (op, fld, raw) => {
+      if (fld.ty === 'F') return i32ToF32(raw);
+      if (fld.ty === 'Z' || op === 0x5c || op === 0x6a) return Boolean(raw & 1);
+      if (fld.ty === 'B' || op === 0x5d || op === 0x6b) return s8(raw);
+      if (fld.ty === 'C' || op === 0x5e || op === 0x6c) return raw & 0xffff;
+      if (fld.ty === 'S' || op === 0x5f || op === 0x6d) return s16(raw);
+      return raw;
+    };
+    const execBinOp = (kind, d, a, b) => {
+      if (kind <= 10) {
+        const ia = regs[a] | 0;
+        const ib = regs[b] | 0;
+        switch (kind) {
+          case 0: regs[d] = (ia + ib) | 0; break;
+          case 1: regs[d] = (ia - ib) | 0; break;
+          case 2: regs[d] = Math.imul(ia, ib); break;
+          case 3: regs[d] = Math.trunc(ia / ib) | 0; break;
+          case 4: regs[d] = (ia % ib) | 0; break;
+          case 5: regs[d] = ia & ib; break;
+          case 6: regs[d] = ia | ib; break;
+          case 7: regs[d] = ia ^ ib; break;
+          case 8: regs[d] = ia << (ib & 31); break;
+          case 9: regs[d] = ia >> (ib & 31); break;
+          case 10: regs[d] = (ia >>> (ib & 31)) | 0; break;
+        }
+      } else if (kind <= 21) {
+        const la = readLong(a);
+        if (kind >= 19) {
+          const sh = BigInt(regs[b] & 63);
+          if (kind === 19) writeLong(d, la << sh);
+          else if (kind === 20) writeLong(d, la >> sh);
+          else writeLong(d, BigInt.asUintN(64, la) >> sh);
+        } else {
+          const lb = readLong(b);
+          switch (kind) {
+            case 11: writeLong(d, la + lb); break;
+            case 12: writeLong(d, la - lb); break;
+            case 13: writeLong(d, la * lb); break;
+            case 14: writeLong(d, la / lb); break;
+            case 15: writeLong(d, la % lb); break;
+            case 16: writeLong(d, la & lb); break;
+            case 17: writeLong(d, la | lb); break;
+            case 18: writeLong(d, la ^ lb); break;
+          }
+        }
+      } else if (kind <= 26) {
+        const fa = i32ToF32(regs[a]);
+        const fb = i32ToF32(regs[b]);
+        const rVal = kind === 22 ? fa + fb : (kind === 23 ? fa - fb : (kind === 24 ? fa * fb : (kind === 25 ? fa / fb : fa % fb)));
+        regs[d] = f32ToI32(rVal);
+      } else {
+        const da = readDouble(a);
+        const db = readDouble(b);
+        const rVal = kind === 27 ? da + db : (kind === 28 ? da - db : (kind === 29 ? da * db : (kind === 30 ? da / db : da % db)));
+        writeDouble(d, rVal);
+      }
+    };
+    const execLitOp = (subOp, d, s, lit) => {
+      const ia = regs[s] | 0;
+      switch (subOp) {
+        case 0: regs[d] = (ia + lit) | 0; break;
+        case 1: regs[d] = (lit - ia) | 0; break;
+        case 2: regs[d] = Math.imul(ia, lit); break;
+        case 3: regs[d] = Math.trunc(ia / lit) | 0; break;
+        case 4: regs[d] = (ia % lit) | 0; break;
+        case 5: regs[d] = ia & lit; break;
+        case 6: regs[d] = ia | lit; break;
+        case 7: regs[d] = ia ^ lit; break;
+        case 8: regs[d] = ia << (lit & 31); break;
+        case 9: regs[d] = ia >> (lit & 31); break;
+        case 10: regs[d] = (ia >>> (lit & 31)) | 0; break;
+      }
+    };
+
     const paramDescs = methodEntry.method.proto.params;
     let r = nRegs - ins;
     let aIdx = 0;
@@ -370,9 +476,11 @@ function createDalvikRuntime(dex, framework) {
     }
     for (const p of paramDescs) {
       if (p === 'J') {
-        const b = BigInt(Math.trunc(argVals[aIdx++]));
-        regs[r++] = Number(b & 0xffffffffn) | 0;
-        regs[r++] = Number((b >> 32n) & 0xffffffffn) | 0;
+        writeLong(r, BigInt(Math.trunc(argVals[aIdx++])));
+        r += 2;
+      } else if (p === 'D') {
+        writeDouble(r, argVals[aIdx++]);
+        r += 2;
       } else {
         regs[r++] = encodeVal(p, argVals[aIdx++]);
       }
@@ -390,6 +498,27 @@ function createDalvikRuntime(dex, framework) {
       const len = insnLength(insns, pc);
       const curPc = pc;
       try {
+        if (op >= 0x90 && op <= 0xaf) {
+          execBinOp(op - 0x90, (w0 >> 8) & 0xff, insns[pc + 1] & 0xff, (insns[pc + 1] >> 8) & 0xff);
+          pc += len;
+          continue;
+        }
+        if (op >= 0xb0 && op <= 0xcf) {
+          const d = (w0 >> 8) & 0xf;
+          execBinOp(op - 0xb0, d, d, (w0 >> 12) & 0xf);
+          pc += len;
+          continue;
+        }
+        if (op >= 0xd0 && op <= 0xd7) {
+          execLitOp(op - 0xd0, (w0 >> 8) & 0xf, (w0 >> 12) & 0xf, s16(insns[pc + 1]));
+          pc += len;
+          continue;
+        }
+        if (op >= 0xd8 && op <= 0xe2) {
+          execLitOp(op - 0xd8, (w0 >> 8) & 0xff, insns[pc + 1] & 0xff, s8(insns[pc + 1] >> 8));
+          pc += len;
+          continue;
+        }
         switch (op) {
           case 0x00: pc += len; break;
           case 0x01: case 0x07: regs[(w0 >> 8) & 0xf] = regs[(w0 >> 12) & 0xf]; pc += len; break;
@@ -428,11 +557,17 @@ function createDalvikRuntime(dex, framework) {
             if (ret === 'F') return i32ToF32(rVal);
             return rVal | 0;
           }
+          case 0x10: {
+            const r = (w0 >> 8) & 0xff;
+            return methodEntry.method.proto.ret === 'D' ? readDouble(r) : Number(readLong(r));
+          }
           case 0x11: return regs[(w0 >> 8) & 0xff];
           case 0x12: regs[(w0 >> 8) & 0xf] = ((w0 >> 12) << 28) >> 28; pc += len; break;
           case 0x13: regs[(w0 >> 8) & 0xff] = s16(insns[pc + 1]); pc += len; break;
           case 0x14: regs[(w0 >> 8) & 0xff] = (insns[pc + 1] | (insns[pc + 2] << 16)) | 0; pc += len; break;
           case 0x15: regs[(w0 >> 8) & 0xff] = (insns[pc + 1] << 16) | 0; pc += len; break;
+          case 0x16: writeLong((w0 >> 8) & 0xff, BigInt(s16(insns[pc + 1]))); pc += len; break;
+          case 0x17: writeLong((w0 >> 8) & 0xff, BigInt((insns[pc + 1] | (insns[pc + 2] << 16)) | 0)); pc += len; break;
           case 0x18: {
             const d = (w0 >> 8) & 0xff;
             regs[d] = (insns[pc + 1] | (insns[pc + 2] << 16)) | 0;
@@ -447,6 +582,8 @@ function createDalvikRuntime(dex, framework) {
             pc += len;
             break;
           }
+          case 0x1a: regs[(w0 >> 8) & 0xff] = dex.strings[insns[pc + 1]]; pc += len; break;
+          case 0x1b: regs[(w0 >> 8) & 0xff] = dex.strings[(insns[pc + 1] | (insns[pc + 2] << 16)) >>> 0]; pc += len; break;
           case 0x1c: regs[(w0 >> 8) & 0xff] = framework.get(dex.types[insns[pc + 1]])?.clsToken ?? dex.types[insns[pc + 1]]; pc += len; break;
           case 0x1f: {
             const reg = (w0 >> 8) & 0xff;
@@ -500,12 +637,23 @@ function createDalvikRuntime(dex, framework) {
             pc += len;
             break;
           }
+          case 0x2f: case 0x30: {
+            const d = (w0 >> 8) & 0xff;
+            const a = insns[pc + 1] & 0xff;
+            const b = (insns[pc + 1] >> 8) & 0xff;
+            const da = readDouble(a);
+            const db = readDouble(b);
+            if (Number.isNaN(da) || Number.isNaN(db)) regs[d] = op === 0x2f ? -1 : 1;
+            else regs[d] = da < db ? -1 : (da > db ? 1 : 0);
+            pc += len;
+            break;
+          }
           case 0x31: {
             const d = (w0 >> 8) & 0xff;
             const a = insns[pc + 1] & 0xff;
             const b = (insns[pc + 1] >> 8) & 0xff;
-            const la = (BigInt.asIntN(32, BigInt(regs[a + 1] | 0)) << 32n) | BigInt(regs[a] >>> 0);
-            const lb = (BigInt.asIntN(32, BigInt(regs[b + 1] | 0)) << 32n) | BigInt(regs[b] >>> 0);
+            const la = readLong(a);
+            const lb = readLong(b);
             regs[d] = la < lb ? -1 : (la > lb ? 1 : 0);
             pc += len;
             break;
@@ -527,29 +675,59 @@ function createDalvikRuntime(dex, framework) {
             pc += taken ? s16(insns[pc + 1]) : len;
             break;
           }
-          case 0x44: case 0x46: {
+          case 0x44: case 0x46: case 0x47: case 0x48: case 0x49: case 0x4a: {
             const d = (w0 >> 8) & 0xff;
             const arr = regs[insns[pc + 1] & 0xff];
             const idx = regs[(insns[pc + 1] >> 8) & 0xff] | 0;
-            regs[d] = arr[idx];
+            const val = arr[idx];
+            if (op === 0x47) regs[d] = val ? 1 : 0;
+            else if (op === 0x48) regs[d] = s8(val);
+            else if (op === 0x49) regs[d] = val & 0xffff;
+            else if (op === 0x4a) regs[d] = s16(val);
+            else regs[d] = val;
             pc += len;
             break;
           }
-          case 0x4b: {
+          case 0x45: {
+            const d = (w0 >> 8) & 0xff;
+            const arr = regs[insns[pc + 1] & 0xff];
+            const idx = regs[(insns[pc + 1] >> 8) & 0xff] | 0;
+            const val = arr[idx];
+            if (Array.isArray(val)) {
+              regs[d] = val[0];
+              regs[d + 1] = val[1];
+            } else {
+              writeDouble(d, val || 0);
+            }
+            pc += len;
+            break;
+          }
+          case 0x4b: case 0x4d: case 0x4e: case 0x4f: case 0x50: case 0x51: {
             const s = (w0 >> 8) & 0xff;
             const arr = regs[insns[pc + 1] & 0xff];
             const idx = regs[(insns[pc + 1] >> 8) & 0xff] | 0;
-            arr[idx] = regs[s];
+            const raw = regs[s];
+            if (op === 0x4e) arr[idx] = raw & 1;
+            else if (op === 0x4f) arr[idx] = s8(raw);
+            else if (op === 0x50) arr[idx] = raw & 0xffff;
+            else if (op === 0x51) arr[idx] = s16(raw);
+            else arr[idx] = raw;
             pc += len;
             break;
           }
-          case 0x52: case 0x54: case 0x55: {
+          case 0x4c: {
+            const s = (w0 >> 8) & 0xff;
+            const arr = regs[insns[pc + 1] & 0xff];
+            const idx = regs[(insns[pc + 1] >> 8) & 0xff] | 0;
+            arr[idx] = [regs[s], regs[s + 1]];
+            pc += len;
+            break;
+          }
+          case 0x52: case 0x54: case 0x55: case 0x56: case 0x57: case 0x58: {
             const d = (w0 >> 8) & 0xf;
             const obj = regs[(w0 >> 12) & 0xf];
             const fld = dex.fields[insns[pc + 1]];
-            if (fld.ty === 'F') regs[d] = f32ToI32(obj[fld.name]);
-            else if (fld.ty === 'Z') regs[d] = obj[fld.name] ? 1 : 0;
-            else regs[d] = obj[fld.name];
+            regs[d] = decodeFieldRead(op, fld, obj[fld.name]);
             pc += len;
             break;
           }
@@ -557,39 +735,67 @@ function createDalvikRuntime(dex, framework) {
             const d = (w0 >> 8) & 0xf;
             const obj = regs[(w0 >> 12) & 0xf];
             const fld = dex.fields[insns[pc + 1]];
-            const [lo, hi] = encodeVal('J', obj[fld.name]);
-            regs[d] = lo;
-            regs[d + 1] = hi;
+            const v = obj[fld.name] ?? 0;
+            if (fld.ty === 'D') writeDouble(d, v);
+            else writeLong(d, BigInt(Math.trunc(v)));
             pc += len;
             break;
           }
-          case 0x59: {
+          case 0x59: case 0x5b: case 0x5c: case 0x5d: case 0x5e: case 0x5f: {
             const s = (w0 >> 8) & 0xf;
             const obj = regs[(w0 >> 12) & 0xf];
             const fld = dex.fields[insns[pc + 1]];
-            obj[fld.name] = fld.ty === 'F' ? i32ToF32(regs[s]) : regs[s];
+            obj[fld.name] = encodeFieldWrite(op, fld, regs[s]);
             pc += len;
             break;
           }
-          case 0x60: case 0x62: {
+          case 0x5a: {
+            const s = (w0 >> 8) & 0xf;
+            const obj = regs[(w0 >> 12) & 0xf];
+            const fld = dex.fields[insns[pc + 1]];
+            obj[fld.name] = fld.ty === 'D' ? readDouble(s) : Number(readLong(s));
+            pc += len;
+            break;
+          }
+          case 0x60: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: {
             const d = (w0 >> 8) & 0xff;
             const fld = dex.fields[insns[pc + 1]];
-            regs[d] = framework.get(fld.cls)?.staticFields?.[fld.name];
+            const v = framework.get(fld.cls)?.staticFields?.[fld.name];
+            regs[d] = decodeFieldRead(op, fld, v);
             pc += len;
             break;
           }
-          case 0x67: case 0x69: {
+          case 0x61: {
+            const d = (w0 >> 8) & 0xff;
+            const fld = dex.fields[insns[pc + 1]];
+            const v = framework.get(fld.cls)?.staticFields?.[fld.name] ?? 0;
+            if (fld.ty === 'D') writeDouble(d, v);
+            else writeLong(d, BigInt(Math.trunc(v)));
+            pc += len;
+            break;
+          }
+          case 0x67: case 0x69: case 0x6a: case 0x6b: case 0x6c: case 0x6d: {
             const s = (w0 >> 8) & 0xff;
             const fld = dex.fields[insns[pc + 1]];
             let entry = framework.get(fld.cls);
             if (!entry) { entry = { staticFields: {} }; framework.set(fld.cls, entry); }
             entry.staticFields ||= {};
-            entry.staticFields[fld.name] = regs[s];
+            entry.staticFields[fld.name] = encodeFieldWrite(op, fld, regs[s]);
+            pc += len;
+            break;
+          }
+          case 0x68: {
+            const s = (w0 >> 8) & 0xff;
+            const fld = dex.fields[insns[pc + 1]];
+            let entry = framework.get(fld.cls);
+            if (!entry) { entry = { staticFields: {} }; framework.set(fld.cls, entry); }
+            entry.staticFields ||= {};
+            entry.staticFields[fld.name] = fld.ty === 'D' ? readDouble(s) : Number(readLong(s));
             pc += len;
             break;
           }
           case 0x6e: case 0x6f: case 0x70: case 0x71: case 0x72:
-          case 0x74: case 0x75: case 0x76: case 0x77: {
+          case 0x74: case 0x75: case 0x76: case 0x77: case 0x78: {
             const isRange = op >= 0x74;
             const isStatic = op === 0x71 || op === 0x77;
             let argRegs;
@@ -631,129 +837,35 @@ function createDalvikRuntime(dex, framework) {
             pc += len;
             break;
           }
-          case 0x7f: {
+          case 0x7b: case 0x7c: case 0x7d: case 0x7e: case 0x7f:
+          case 0x80: case 0x81: case 0x82: case 0x83: case 0x84:
+          case 0x85: case 0x86: case 0x87: case 0x88: case 0x89:
+          case 0x8a: case 0x8b: case 0x8c: case 0x8d: case 0x8e: case 0x8f: {
             const d = (w0 >> 8) & 0xf;
             const s = (w0 >> 12) & 0xf;
-            regs[d] = f32ToI32(-i32ToF32(regs[s]));
-            pc += len;
-            break;
-          }
-          case 0x81: {
-            const d = (w0 >> 8) & 0xf;
-            const s = (w0 >> 12) & 0xf;
-            const b = BigInt(regs[s] | 0);
-            regs[d] = Number(b & 0xffffffffn) | 0;
-            regs[d + 1] = Number((b >> 32n) & 0xffffffffn) | 0;
-            pc += len;
-            break;
-          }
-          case 0x82: regs[(w0 >> 8) & 0xf] = f32ToI32(regs[(w0 >> 12) & 0xf] | 0); pc += len; break;
-          case 0x85: {
-            const d = (w0 >> 8) & 0xf;
-            const s = (w0 >> 12) & 0xf;
-            const l = (BigInt.asIntN(32, BigInt(regs[s + 1] | 0)) << 32n) | BigInt(regs[s] >>> 0);
-            regs[d] = f32ToI32(Number(l));
-            pc += len;
-            break;
-          }
-          case 0x87: regs[(w0 >> 8) & 0xf] = Math.trunc(i32ToF32(regs[(w0 >> 12) & 0xf])) | 0; pc += len; break;
-          case 0x89: {
-            const d = (w0 >> 8) & 0xf;
-            const s = (w0 >> 12) & 0xf;
-            const [lo, hi] = f64ToWords(i32ToF32(regs[s]));
-            regs[d] = lo;
-            regs[d + 1] = hi;
-            pc += len;
-            break;
-          }
-          case 0x8c: {
-            const d = (w0 >> 8) & 0xf;
-            const s = (w0 >> 12) & 0xf;
-            regs[d] = f32ToI32(wordsToF64(regs[s], regs[s + 1]));
-            pc += len;
-            break;
-          }
-          case 0x91: {
-            const d = (w0 >> 8) & 0xff;
-            const a = insns[pc + 1] & 0xff;
-            const b = (insns[pc + 1] >> 8) & 0xff;
-            regs[d] = ((regs[a] | 0) - (regs[b] | 0)) | 0;
-            pc += len;
-            break;
-          }
-          case 0xa6: case 0xa7: case 0xa8: case 0xa9: {
-            const d = (w0 >> 8) & 0xff;
-            const a = insns[pc + 1] & 0xff;
-            const b = (insns[pc + 1] >> 8) & 0xff;
-            const fa = i32ToF32(regs[a]);
-            const fb = i32ToF32(regs[b]);
-            const rVal = op === 0xa6 ? fa + fb : (op === 0xa7 ? fa - fb : (op === 0xa8 ? fa * fb : fa / fb));
-            regs[d] = f32ToI32(rVal);
-            pc += len;
-            break;
-          }
-          case 0xad: {
-            const d = (w0 >> 8) & 0xff;
-            const a = insns[pc + 1] & 0xff;
-            const b = (insns[pc + 1] >> 8) & 0xff;
-            const [lo, hi] = f64ToWords(wordsToF64(regs[a], regs[a + 1]) * wordsToF64(regs[b], regs[b + 1]));
-            regs[d] = lo;
-            regs[d + 1] = hi;
-            pc += len;
-            break;
-          }
-          case 0xb0: {
-            const d = (w0 >> 8) & 0xf;
-            const s = (w0 >> 12) & 0xf;
-            regs[d] = ((regs[d] | 0) + (regs[s] | 0)) | 0;
-            pc += len;
-            break;
-          }
-          case 0xbc: {
-            const d = (w0 >> 8) & 0xf;
-            const s = (w0 >> 12) & 0xf;
-            const la = (BigInt.asIntN(32, BigInt(regs[d + 1] | 0)) << 32n) | BigInt(regs[d] >>> 0);
-            const lb = (BigInt.asIntN(32, BigInt(regs[s + 1] | 0)) << 32n) | BigInt(regs[s] >>> 0);
-            const res = la - lb;
-            regs[d] = Number(res & 0xffffffffn) | 0;
-            regs[d + 1] = Number((res >> 32n) & 0xffffffffn) | 0;
-            pc += len;
-            break;
-          }
-          case 0xc6: case 0xc7: case 0xc8: case 0xc9: {
-            const d = (w0 >> 8) & 0xf;
-            const s = (w0 >> 12) & 0xf;
-            const fa = i32ToF32(regs[d]);
-            const fb = i32ToF32(regs[s]);
-            const rVal = op === 0xc6 ? fa + fb : (op === 0xc7 ? fa - fb : (op === 0xc8 ? fa * fb : fa / fb));
-            regs[d] = f32ToI32(rVal);
-            pc += len;
-            break;
-          }
-          case 0xcb: case 0xcc: {
-            const d = (w0 >> 8) & 0xf;
-            const s = (w0 >> 12) & 0xf;
-            const da = wordsToF64(regs[d], regs[d + 1]);
-            const db = wordsToF64(regs[s], regs[s + 1]);
-            const [lo, hi] = f64ToWords(op === 0xcb ? da + db : da - db);
-            regs[d] = lo;
-            regs[d + 1] = hi;
-            pc += len;
-            break;
-          }
-          case 0xd8: {
-            const d = (w0 >> 8) & 0xff;
-            const s = insns[pc + 1] & 0xff;
-            const lit = s8(insns[pc + 1] >> 8);
-            regs[d] = ((regs[s] | 0) + lit) | 0;
-            pc += len;
-            break;
-          }
-          case 0xd9: {
-            const d = (w0 >> 8) & 0xff;
-            const s = insns[pc + 1] & 0xff;
-            const lit = s8(insns[pc + 1] >> 8);
-            regs[d] = (lit - (regs[s] | 0)) | 0;
+            switch (op) {
+              case 0x7b: regs[d] = (-(regs[s] | 0)) | 0; break;
+              case 0x7c: regs[d] = (~(regs[s] | 0)) | 0; break;
+              case 0x7d: writeLong(d, -readLong(s)); break;
+              case 0x7e: writeLong(d, ~readLong(s)); break;
+              case 0x7f: regs[d] = f32ToI32(-i32ToF32(regs[s])); break;
+              case 0x80: writeDouble(d, -readDouble(s)); break;
+              case 0x81: writeLong(d, BigInt(regs[s] | 0)); break;
+              case 0x82: regs[d] = f32ToI32(regs[s] | 0); break;
+              case 0x83: writeDouble(d, regs[s] | 0); break;
+              case 0x84: regs[d] = Number(BigInt.asIntN(32, readLong(s))) | 0; break;
+              case 0x85: regs[d] = f32ToI32(Number(readLong(s))); break;
+              case 0x86: writeDouble(d, Number(readLong(s))); break;
+              case 0x87: regs[d] = toInt32Sat(i32ToF32(regs[s])); break;
+              case 0x88: writeLong(d, toInt64Sat(i32ToF32(regs[s]))); break;
+              case 0x89: writeDouble(d, i32ToF32(regs[s])); break;
+              case 0x8a: regs[d] = toInt32Sat(readDouble(s)); break;
+              case 0x8b: writeLong(d, toInt64Sat(readDouble(s))); break;
+              case 0x8c: regs[d] = f32ToI32(readDouble(s)); break;
+              case 0x8d: regs[d] = s8(regs[s]); break;
+              case 0x8e: regs[d] = regs[s] & 0xffff; break;
+              case 0x8f: regs[d] = s16(regs[s]); break;
+            }
             pc += len;
             break;
           }
@@ -1343,4 +1455,62 @@ test('MetricAffectingSpan, UnderlineSpan, Emoji, and RTL bounds execute cleanly 
   assert.ok(rRtl.glyphs.items[1].left < rRtl.glyphs.items[0].left);
   assert.equal(rRtl.canvas.blurDraws[0].x, 300 - 27);
   assert.equal(rRtl.canvas.blurDraws[1].x, 300 - 54);
+});
+
+test('Dalvik VM handles extended opcodes, saturation, narrowing, and unsigned shifts', () => {
+  const mkEntry = (name, params, ret, regs, ins, insns) => ({
+    method: { cls: 'LTest;', name, proto: { params, ret } },
+    isStatic: true,
+    code: { regs, ins, outs: 0, insns: Uint16Array.from(insns), tries: [] },
+  });
+  const directMethods = new Map([
+    ['subLong(JJ)J', mkEntry('subLong', ['J', 'J'], 'J', 6, 4, [0x009c, 0x0402, 0x0010])],
+    ['addLong(JJ)J', mkEntry('addLong', ['J', 'J'], 'J', 6, 4, [0x009b, 0x0402, 0x0010])],
+    ['addSubInt(III)I', mkEntry('addSubInt', ['I', 'I', 'I'], 'I', 5, 3, [0x0090, 0x0302, 0x0091, 0x0400, 0x000f])],
+    ['dblOps(DD)D', mkEntry('dblOps', ['D', 'D'], 'D', 8, 4, [0x00ab, 0x0604, 0x00ac, 0x0600, 0x00ad, 0x0600, 0x00ae, 0x0600, 0x0010])],
+    ['callIface(Ljava/lang/Object;I)I', mkEntry('callIface', ['Ljava/lang/Object;', 'I'], 'I', 3, 2, [0x0278, 0x0000, 0x0001, 0x000a, 0x000f])],
+    ['constWide16()J', mkEntry('constWide16', [], 'J', 2, 0, [0x0016, 0xfffb, 0x0010])],
+    ['constWide32()J', mkEntry('constWide32', [], 'J', 2, 0, [0x0017, 0x0000, 0x0001, 0x0010])],
+    ['constStr()Ljava/lang/String;', mkEntry('constStr', [], 'Ljava/lang/String;', 1, 0, [0x001a, 0x0000, 0x0011])],
+    ['cmpDbl(DD)I', mkEntry('cmpDbl', ['D', 'D'], 'I', 5, 4, [0x002f, 0x0301, 0x000f])],
+    ['byteArr()I', mkEntry('byteArr', [], 'I', 3, 0, [0x1012, 0x0023, 0x0000, 0x0113, 0x00ff, 0x0212, 0x014f, 0x0200, 0x0248, 0x0200, 0x020f])],
+    ['boolField(Ljava/lang/Object;)Z', mkEntry('boolField', ['Ljava/lang/Object;'], 'Z', 3, 1, [0x2012, 0x205c, 0x0000, 0x2055, 0x0000, 0x000f])],
+    ['uninitLong(Ljava/lang/Object;)J', mkEntry('uninitLong', ['Ljava/lang/Object;'], 'J', 3, 1, [0x2053, 0x0001, 0x0010])],
+    ['dblToIntSat(D)I', mkEntry('dblToIntSat', ['D'], 'I', 2, 2, [0x008a, 0x000f])],
+    ['dblToLongSat(D)J', mkEntry('dblToLongSat', ['D'], 'J', 2, 2, [0x008b, 0x0010])],
+    ['ushrZero(Ljava/lang/Object;I)I', mkEntry('ushrZero', ['Ljava/lang/Object;', 'I'], 'I', 3, 2, [0x0012, 0x02e2, 0x0002, 0x02ba, 0x1259, 0x0002, 0x020f])],
+    ['litAnd2Addr(I)I', mkEntry('litAnd2Addr', ['I'], 'I', 2, 1, [0x11d0, 0x0005, 0x01d8, 0x0201, 0x11b0, 0x010f])],
+  ]);
+  const obj = { flag: true, count: 0 };
+  const rt = createDalvikRuntime({
+    strings: ['hello-dex'],
+    types: ['[B'],
+    fields: [
+      { cls: 'LObj;', ty: 'Z', name: 'flag' },
+      { cls: 'LObj;', ty: 'J', name: 'uninit' },
+      { cls: 'LObj;', ty: 'I', name: 'count' },
+    ],
+    methods: [{ cls: 'LIface;', name: 'ping', proto: { params: ['I'], ret: 'I' } }],
+    classes: new Map([['LTest;', { directMethods, virtualMethods: new Map() }]]),
+  }, new Map());
+
+  assert.equal(rt.invoke('LTest;', 'subLong', ['J', 'J'], 'J', true, 1270, 1000), 270);
+  assert.equal(rt.invoke('LTest;', 'addLong', ['J', 'J'], 'J', true, 1270, 1000), 2270);
+  assert.equal(rt.invoke('LTest;', 'addSubInt', ['I', 'I', 'I'], 'I', true, 10, 7, 4), 13);
+  assert.equal(rt.invoke('LTest;', 'dblOps', ['D', 'D'], 'D', true, 6, 2), 6);
+  assert.equal(rt.invoke('LTest;', 'callIface', ['Ljava/lang/Object;', 'I'], 'I', true, { ping: x => x + 5 }, 37), 42);
+  assert.equal(rt.invoke('LTest;', 'constWide16', [], 'J', true), -5);
+  assert.equal(rt.invoke('LTest;', 'constWide32', [], 'J', true), 65536);
+  assert.equal(rt.invoke('LTest;', 'constStr', [], 'Ljava/lang/String;', true), 'hello-dex');
+  assert.equal(rt.invoke('LTest;', 'cmpDbl', ['D', 'D'], 'I', true, Number.NaN, 1), -1);
+  assert.equal(rt.invoke('LTest;', 'byteArr', [], 'I', true), -1);
+  assert.equal(rt.invoke('LTest;', 'boolField', ['Ljava/lang/Object;'], 'Z', true, obj), false);
+  assert.equal(rt.invoke('LTest;', 'uninitLong', ['Ljava/lang/Object;'], 'J', true, obj), 0);
+  assert.equal(rt.invoke('LTest;', 'dblToIntSat', ['D'], 'I', true, Number.NaN), 0);
+  assert.equal(rt.invoke('LTest;', 'dblToIntSat', ['D'], 'I', true, Number.POSITIVE_INFINITY), 2147483647);
+  assert.equal(rt.invoke('LTest;', 'dblToLongSat', ['D'], 'J', true, Number.NaN), 0);
+  assert.equal(rt.invoke('LTest;', 'dblToLongSat', ['D'], 'J', true, Number.NEGATIVE_INFINITY), -9223372036854775808);
+  assert.equal(rt.invoke('LTest;', 'ushrZero', ['Ljava/lang/Object;', 'I'], 'I', true, obj, -1), -1);
+  assert.equal(obj.count, -1);
+  assert.equal(rt.invoke('LTest;', 'litAnd2Addr', ['I'], 'I', true, 3), 20);
 });
