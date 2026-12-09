@@ -1,0 +1,48 @@
+name: Build & Test Text Animation
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Build plugin from Java & JS sources
+        run: python3 scripts/build.py --out dist/text_animation.inu.js
+
+      - name: Run plugin and DEX tests
+        env:
+          REQUIRE_BUILT_DEX: '1'
+        run: node --test tests/*.test.cjs
+
+      - name: Upload built plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: text_animation.inu.js
+          path: dist/text_animation.inu.js
+
+      - name: Attach plugin to GitHub Release
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/text_animation.inu.js

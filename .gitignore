@@ -1,0 +1,8 @@
+dist/
+build/
+*.dex
+*.class
+*.jar
+node_modules/
+__pycache__/
+.DS_Store
