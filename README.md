@@ -4,27 +4,6 @@
 
 Оригинальная идея и реализация: `@itskotovski` и `@mishabotov` (порт на Inugram).
 
-## Прозрачность и безопасность
-
-В этом репозитории **нет скрытых бинарных файлов** — ни готовых `.dex`, `.jar`, `.class`, ни захардкоженных `DEX_BASE64`-строк:
-
-- Весь Java-код ядра (`src/java/com/textanimation/*.java`) и минимальная прослойка `XposedBridge` (`src/java/de/robv/android/xposed/*.java`) полностью открыты.
-- Весь JS-код плагина, настройки, превью и 8 Xposed/JVM-рутин находятся в `src/plugin.js` (вместо байткода там стоит плейсхолдер `'__DEX_BASE64__'`).
-- Итоговый файл `dist/text_animation.inu.js` собирается воспроизводимо из этих исходников скриптом `scripts/build.py` (или автоматически через GitHub Actions в `.github/workflows/build.yml`).
-
-### Разрешения (`@grant`) и затрагиваемые классы
-
-Плагин запрашивает ровно два разрешения, необходимых для перехвата рисования поля ввода:
-
-- `unsafe.jvm` — загрузка скомпилированного `classes.dex` через `InMemoryDexClassLoader` (с fallback на `DexClassLoader` в `codeCacheDir`), синхронизация настроек и нативный виджет предпросмотра (`EditTextCaption`).
-- `unsafe.xposed` — установка хуков только на:
-  - `org.telegram.ui.Components.EditTextBoldCursor#onDraw(Canvas)` (отрисовка анимации появления букв, курсора и выделения),
-  - `android.widget.TextView#onDraw(Canvas)` (клиппинг нативных глифов поверх `QuoteSpan`),
-  - `org.telegram.ui.Components.EditTextBoldCursor` — смена/обновление курсора,
-  - `org.telegram.ui.Components.ChatActivityEnterView` — взрыв частиц в сторону кнопки отправки (`sendMessage` / `sendMessageInternal`).
-
-В коде **нет** сетевых запросов, телеметрии, чтения личных чатов/токенов, доступа к внешним файлам и скрытых диалогов.
-
 ## Структура проекта
 
 ```text
@@ -67,7 +46,3 @@ node --test tests/plugin.test.cjs
 # Полный прогон после сборки dist/text_animation.inu.js
 REQUIRE_BUILT_DEX=1 node --test tests/*.test.cjs
 ```
-
-## Авторство и лицензия
-
-Порт основан на плагине **Text Animation** от `@itskotovski` и `@mishabotov`. Оригинальная лицензия авторами отдельно не публиковалась; перед коммерческим использованием или форком уточните условия у авторов оригинала.
