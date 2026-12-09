@@ -468,6 +468,17 @@ function createDalvikRuntime(dex, framework) {
       }
     };
 
+    const readS32 = idx => (insns[idx] | (insns[idx + 1] << 16)) | 0;
+    const readArgRegs = (isRange, w0, pc) => {
+      if (isRange) {
+        const cnt = (w0 >> 8) & 0xff;
+        const start = insns[pc + 2];
+        return Array.from({ length: cnt }, (_, i) => start + i);
+      }
+      const cnt = (w0 >> 12) & 0xf;
+      const w2 = insns[pc + 2];
+      return [w2 & 0xf, (w2 >> 4) & 0xf, (w2 >> 8) & 0xf, (w2 >> 12) & 0xf, (w0 >> 8) & 0xf].slice(0, cnt);
+    };
     const paramDescs = methodEntry.method.proto.params;
     let r = nRegs - ins;
     let aIdx = 0;
@@ -524,19 +535,13 @@ function createDalvikRuntime(dex, framework) {
           case 0x01: case 0x07: regs[(w0 >> 8) & 0xf] = regs[(w0 >> 12) & 0xf]; pc += len; break;
           case 0x02: case 0x08: regs[(w0 >> 8) & 0xff] = regs[insns[pc + 1]]; pc += len; break;
           case 0x03: case 0x09: regs[insns[pc + 1]] = regs[insns[pc + 2]]; pc += len; break;
-          case 0x04: {
-            const d = (w0 >> 8) & 0xf;
-            const s = (w0 >> 12) & 0xf;
-            regs[d] = regs[s];
-            regs[d + 1] = regs[s + 1];
-            pc += len;
-            break;
-          }
-          case 0x05: {
-            const d = (w0 >> 8) & 0xff;
-            const s = insns[pc + 1];
-            regs[d] = regs[s];
-            regs[d + 1] = regs[s + 1];
+          case 0x04: case 0x05: case 0x06: {
+            const d = op === 0x04 ? ((w0 >> 8) & 0xf) : (op === 0x06 ? insns[pc + 1] : ((w0 >> 8) & 0xff));
+            const s = op === 0x04 ? ((w0 >> 12) & 0xf) : (op === 0x06 ? insns[pc + 2] : insns[pc + 1]);
+            const lo = regs[s];
+            const hi = regs[s + 1];
+            regs[d] = lo;
+            regs[d + 1] = hi;
             pc += len;
             break;
           }
@@ -585,6 +590,7 @@ function createDalvikRuntime(dex, framework) {
           case 0x1a: regs[(w0 >> 8) & 0xff] = dex.strings[insns[pc + 1]]; pc += len; break;
           case 0x1b: regs[(w0 >> 8) & 0xff] = dex.strings[(insns[pc + 1] | (insns[pc + 2] << 16)) >>> 0]; pc += len; break;
           case 0x1c: regs[(w0 >> 8) & 0xff] = framework.get(dex.types[insns[pc + 1]])?.clsToken ?? dex.types[insns[pc + 1]]; pc += len; break;
+          case 0x1d: case 0x1e: pc += len; break;
           case 0x1f: {
             const reg = (w0 >> 8) & 0xff;
             const targetDesc = dex.types[insns[pc + 1]];
@@ -623,9 +629,63 @@ function createDalvikRuntime(dex, framework) {
             pc += len;
             break;
           }
+          case 0x24: case 0x25: {
+            lastResult = readArgRegs(op === 0x25, w0, pc).map(idx => regs[idx]);
+            pc += len;
+            break;
+          }
+          case 0x26: {
+            const arr = regs[(w0 >> 8) & 0xff];
+            const p = pc + readS32(pc + 1);
+            assert.equal(insns[p], 0x0300, 'Expected fill-array-data payload');
+            const width = insns[p + 1];
+            const size = readS32(p + 2) >>> 0;
+            const base = p + 4;
+            for (let i = 0; i < size; i++) {
+              if (width === 1) {
+                const u = insns[base + (i >> 1)];
+                arr[i] = s8((i & 1) ? (u >> 8) : (u & 0xff));
+              } else if (width === 2) {
+                arr[i] = insns[base + i];
+              } else if (width === 4) {
+                arr[i] = readS32(base + i * 2);
+              } else if (width === 8) {
+                arr[i] = [readS32(base + i * 4), readS32(base + i * 4 + 2)];
+              } else {
+                throw new Error(`Unsupported fill-array-data element width ${width}`);
+              }
+            }
+            pc += len;
+            break;
+          }
           case 0x27: throw regs[(w0 >> 8) & 0xff];
           case 0x28: pc += s8((w0 >> 8) & 0xff); break;
           case 0x29: pc += s16(insns[pc + 1]); break;
+          case 0x2a: pc += readS32(pc + 1); break;
+          case 0x2b: {
+            const val = regs[(w0 >> 8) & 0xff] | 0;
+            const p = pc + readS32(pc + 1);
+            assert.equal(insns[p], 0x0100, 'Expected packed-switch payload');
+            const size = insns[p + 1];
+            const idx = val - readS32(p + 2);
+            pc += idx >= 0 && idx < size ? readS32(p + 4 + idx * 2) : len;
+            break;
+          }
+          case 0x2c: {
+            const val = regs[(w0 >> 8) & 0xff] | 0;
+            const p = pc + readS32(pc + 1);
+            assert.equal(insns[p], 0x0200, 'Expected sparse-switch payload');
+            const size = insns[p + 1];
+            let nextPc = pc + len;
+            for (let i = 0; i < size; i++) {
+              if (readS32(p + 2 + i * 2) === val) {
+                nextPc = pc + readS32(p + 2 + size * 2 + i * 2);
+                break;
+              }
+            }
+            pc = nextPc;
+            break;
+          }
           case 0x2d: case 0x2e: {
             const d = (w0 >> 8) & 0xff;
             const a = insns[pc + 1] & 0xff;
@@ -798,16 +858,7 @@ function createDalvikRuntime(dex, framework) {
           case 0x74: case 0x75: case 0x76: case 0x77: case 0x78: {
             const isRange = op >= 0x74;
             const isStatic = op === 0x71 || op === 0x77;
-            let argRegs;
-            if (isRange) {
-              const cnt = (w0 >> 8) & 0xff;
-              const start = insns[pc + 2];
-              argRegs = Array.from({ length: cnt }, (_, i) => start + i);
-            } else {
-              const cnt = (w0 >> 12) & 0xf;
-              const w2 = insns[pc + 2];
-              argRegs = [w2 & 0xf, (w2 >> 4) & 0xf, (w2 >> 8) & 0xf, (w2 >> 12) & 0xf, (w0 >> 8) & 0xf].slice(0, cnt);
-            }
+            const argRegs = readArgRegs(isRange, w0, pc);
             const m = dex.methods[insns[pc + 1]];
             const vals = [];
             let aPos = 0;
@@ -1480,6 +1531,49 @@ test('Dalvik VM handles extended opcodes, saturation, narrowing, and unsigned sh
     ['dblToLongSat(D)J', mkEntry('dblToLongSat', ['D'], 'J', 2, 2, [0x008b, 0x0010])],
     ['ushrZero(Ljava/lang/Object;I)I', mkEntry('ushrZero', ['Ljava/lang/Object;', 'I'], 'I', 3, 2, [0x0012, 0x02e2, 0x0002, 0x02ba, 0x1259, 0x0002, 0x020f])],
     ['litAnd2Addr(I)I', mkEntry('litAnd2Addr', ['I'], 'I', 2, 1, [0x11d0, 0x0005, 0x01d8, 0x0201, 0x11b0, 0x010f])],
+    ['packedSwitch(I)I', mkEntry('packedSwitch', ['I'], 'I', 2, 1, [
+      0x012b, 0x000c, 0x0000,
+      0xf012, 0x000f,
+      0x2012, 0x000f,
+      0x3012, 0x000f,
+      0x4012, 0x000f,
+      0x0000,
+      0x0100, 0x0003, 0xfffe, 0xffff, 0x0005, 0x0000, 0x0007, 0x0000, 0x0009, 0x0000,
+    ])],
+    ['sparseSwitch(I)I', mkEntry('sparseSwitch', ['I'], 'I', 2, 1, [
+      0x012c, 0x000a, 0x0000,
+      0xf012, 0x000f,
+      0x6012, 0x000f,
+      0x7012, 0x000f,
+      0x0000,
+      0x0200, 0x0002, 0xfffb, 0xffff, 0x002a, 0x0000, 0x0005, 0x0000, 0x0007, 0x0000,
+    ])],
+    ['fillByte(I)I', mkEntry('fillByte', ['I'], 'I', 3, 1, [0x3012, 0x0123, 0x0000, 0x0126, 0x0006, 0x0000, 0x0048, 0x0201, 0x000f, 0x0300, 0x0001, 0x0003, 0x0000, 0x05ff, 0x0080])],
+    ['fillShort(I)I', mkEntry('fillShort', ['I'], 'I', 3, 1, [0x2012, 0x0123, 0x0000, 0x0126, 0x0006, 0x0000, 0x004a, 0x0201, 0x000f, 0x0300, 0x0002, 0x0002, 0x0000, 0xfff6, 0x1234])],
+    ['fillInt(I)I', mkEntry('fillInt', ['I'], 'I', 3, 1, [0x2012, 0x0123, 0x0000, 0x0126, 0x0006, 0x0000, 0x0044, 0x0201, 0x000f, 0x0300, 0x0004, 0x0002, 0x0000, 0x7960, 0xfffe, 0x1170, 0x0001])],
+    ['fillLong(I)J', mkEntry('fillLong', ['I'], 'J', 3, 1, [0x1012, 0x0123, 0x0000, 0x0126, 0x0006, 0x0000, 0x0045, 0x0201, 0x0010, 0x0300, 0x0008, 0x0001, 0x0000, 0xdef0, 0x9abc, 0x5678, 0x1234])],
+    ['miscOps()I', mkEntry('miscOps', [], 'I', 6, 0, [
+      0x4012, 0x7112,
+      0x2024, 0x0000, 0x0010,
+      0x020c,
+      0x1312,
+      0x0225, 0x0000, 0x0002,
+      0x020c,
+      0x0012,
+      0x0246, 0x0002,
+      0x1012,
+      0x0044, 0x0002,
+      0x0216, 0xfffb,
+      0x001d,
+      0x002a, 0x0004, 0x0000,
+      0x0012,
+      0x001e,
+      0x2304,
+      0x0006, 0x0004, 0x0003,
+      0x0090, 0x0400,
+      0x0090, 0x0500,
+      0x000f,
+    ])],
   ]);
   const obj = { flag: true, count: 0 };
   const rt = createDalvikRuntime({
@@ -1513,4 +1607,11 @@ test('Dalvik VM handles extended opcodes, saturation, narrowing, and unsigned sh
   assert.equal(rt.invoke('LTest;', 'ushrZero', ['Ljava/lang/Object;', 'I'], 'I', true, obj, -1), -1);
   assert.equal(obj.count, -1);
   assert.equal(rt.invoke('LTest;', 'litAnd2Addr', ['I'], 'I', true, 3), 20);
+  assert.deepEqual([-3, -2, -1, 0, 1].map(x => rt.invoke('LTest;', 'packedSwitch', ['I'], 'I', true, x)), [-1, 2, 3, 4, -1]);
+  assert.deepEqual([-5, 10, 42].map(x => rt.invoke('LTest;', 'sparseSwitch', ['I'], 'I', true, x)), [6, -1, 7]);
+  assert.deepEqual([0, 1, 2].map(i => rt.invoke('LTest;', 'fillByte', ['I'], 'I', true, i)), [-1, 5, -128]);
+  assert.deepEqual([0, 1].map(i => rt.invoke('LTest;', 'fillShort', ['I'], 'I', true, i)), [-10, 0x1234]);
+  assert.deepEqual([0, 1].map(i => rt.invoke('LTest;', 'fillInt', ['I'], 'I', true, i)), [-100000, 70000]);
+  assert.equal(rt.invoke('LTest;', 'fillLong', ['I'], 'J', true, 0), Number(0x123456789abcdef0n));
+  assert.equal(rt.invoke('LTest;', 'miscOps', [], 'I', true), 1);
 });
